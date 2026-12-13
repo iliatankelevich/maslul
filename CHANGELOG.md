@@ -6,6 +6,27 @@ All notable changes to **maslul** are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **The response cache no longer serves one request's answer to another.** Its key counted
+  attached media instead of reading them, so the same question about a different photo returned
+  the first photo's answer. It also ignored `provider_options` (a pinned Anthropic `system`
+  replaces `Request.system`), `server_tools`, `web_search_max_uses` and `max_tokens`. The key now
+  holds a digest of each attachment's bytes and those fields. Existing in-memory entries are
+  keyed the old way and simply miss.
+- **`verify_cascade` no longer runs client tools twice.** When the verifier rejected a cheap
+  answer that had used tools, the request was re-run from scratch on the top tier, so every tool
+  ran again (a repeated write is a side effect applied twice). The escalated model now resumes
+  the cheap tier's tool turn: it sees the tool calls and results already in hand and continues
+  from them, the same way a retry or a fallback does.
+- **`classify`'s classifier call gets retries, the request timeout and a fallback.** It called
+  the provider directly, so one transient `RateLimited` or `Timeout` from the classifier failed
+  the whole request, `request_timeout` did not apply, and `on_error` never fired. It now retries
+  like any model call. If it keeps failing and `fallback` is enabled, the request routes to
+  `default_level`, as `route_default` would (routing reason `classify:classifier_failed`); the
+  failed result is not cached, and with `fallback` off the error is raised. `AuthError` is never
+  retried.
+
 ## [0.6.1] - 2026-11-22
 
 ### Fixed

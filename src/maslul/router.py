@@ -44,6 +44,7 @@ from maslul.types import (
     ErrorHook,
     HardSignal,
     Level,
+    MediaPart,
     Message,
     ModelSpec,
     ModelUsage,
@@ -233,13 +234,21 @@ class Router:
                     cb(hit)
                 return hit
         strat = strategy or self._config.strategy
-        decision, prepared = await self._route(req, level=level, model=model, strategy=strat)
+        # One tool turn per request, shared by every model call that serves it: a strategy that
+        # answers at one tier and then hands the request to another (VERIFY_CASCADE) resumes the
+        # tools already run instead of running them again.
+        turn = _ToolTurn(list(req.messages)) if _has_tools(req) else None
+        decision, prepared = await self._route(
+            req, level=level, model=model, strategy=strat, turn=turn
+        )
         for cb in self._on_route:
             cb(req, decision)
         if prepared is not None:  # a strategy answered inline (already finalized)
             resp = prepared
         else:
-            resp = await self._execute(decision.spec, decision.level, req, decision.classification)
+            resp = await self._execute(
+                decision.spec, decision.level, req, decision.classification, turn=turn
+            )
         resp.level_used = decision.level
         if cacheable:
             await self._cache.put(cache_key, resp)
@@ -254,6 +263,7 @@ class Router:
         level: Level | None,
         model: str | ModelSpec | None,
         strategy: Strategy,
+        turn: _ToolTurn | None = None,
     ) -> tuple[RoutingDecision, Response | None]:
         if model is not None:  # 0. explicit model pin
             spec = model if isinstance(model, ModelSpec) else ModelSpec.parse(model)
@@ -270,10 +280,10 @@ class Router:
             return RoutingDecision(
                 self._spec_for_level(Level.HARD), Level.HARD, "hard_signal"
             ), None
-        return await self._resolve_middle(req, strategy)  # 4. ambiguous middle
+        return await self._resolve_middle(req, strategy, turn)  # 4. ambiguous middle
 
     async def _resolve_middle(
-        self, req: Request, strategy: Strategy
+        self, req: Request, strategy: Strategy, turn: _ToolTurn | None = None
     ) -> tuple[RoutingDecision, Response | None]:
         """Resolve the ambiguous middle: a caller-supplied classifier wins; else the strategy."""
         if self._classifier is not None:
@@ -292,17 +302,23 @@ class Router:
         if strategy is Strategy.CLASSIFY_AND_ANSWER:
             return await self._classify_and_answer(req)
         if strategy is Strategy.VERIFY_CASCADE:
-            return await self._verify_cascade(req)
+            return await self._verify_cascade(req, turn)
         raise ConfigError(f"unhandled strategy {strategy.value!r}")
 
-    async def _verify_cascade(self, req: Request) -> tuple[RoutingDecision, Response | None]:
+    async def _verify_cascade(
+        self, req: Request, turn: _ToolTurn | None = None
+    ) -> tuple[RoutingDecision, Response | None]:
         """VERIFY_CASCADE: answer at the cheapest tier, run the caller's verifier, and escalate
-        to the most capable tier if it rejects — catching silent under-escalation."""
+        to the most capable tier if it rejects — catching silent under-escalation.
+
+        With client tools, the cheap answer runs in ``turn``, which the escalated answer then
+        resumes: the stronger model sees the tool calls and results already in hand and continues
+        from them, so no tool runs twice for one request."""
         if self._verifier is None:
             raise ConfigError("VERIFY_CASCADE needs a verifier (Router(verifier=...))")
         floor = min(self._config.tiers)
         floor_spec = self._spec_for_level(floor)
-        cheap = await self._execute(floor_spec, floor, req)
+        cheap = await self._execute(floor_spec, floor, req, turn=turn)
         ok = self._verifier(req, cheap)
         if inspect.isawaitable(ok):
             ok = await ok
@@ -334,7 +350,20 @@ class Router:
             response_format=_LEVEL_SCHEMA,
             max_tokens=_CLASSIFY_MAX_TOKENS,
         )
-        resp = await provider.complete(spec, classify_req)
+        try:
+            resp = await self._with_retries(
+                req, spec, lambda: self._invoke(provider, spec, classify_req)
+            )
+        except AuthError:
+            raise
+        except ProviderError:
+            # The classifier only picks a tier; when it keeps failing, route as ROUTE_DEFAULT
+            # would rather than fail a request some tier could answer. Not cached: the next
+            # request tries the classifier again. The failed attempts produced no usage.
+            if not self._config.fallback:
+                raise
+            level = self._config.default_level
+            return RoutingDecision(self._spec_for_level(level), level, "classify:classifier_failed")
         level = _parse_classified_level(resp.text)
         self._classify_cache[cache_key] = level
         record = ModelUsage(spec.provider, spec.model, resp.usage)
@@ -374,7 +403,7 @@ class Router:
             )
             return decision, None
         # Answered: finish the turn at this tier — drive the tool loop if client tools are in play.
-        if req.tools and req.tool_executor is not None:
+        if _has_tools(req):
             resp = await self._execute(spec, None, req, seed=first, chain=self._inline_chain(spec))
         else:
             ledger: dict[tuple[str, str], Usage] = {}
@@ -391,6 +420,7 @@ class Router:
         *,
         seed: Response | None = None,
         chain: Iterable[ModelSpec] | None = None,
+        turn: _ToolTurn | None = None,
     ) -> Response:
         """Run the answer with resilience: try the model (retrying transient errors), and on
         persistent failure fall back to the next-higher tier. ``AuthError`` never retries or
@@ -399,14 +429,15 @@ class Router:
         A tool loop survives its failed attempts: the next one resumes from the results already in
         hand, so no tool runs twice for one request, and the usage of every model call that
         succeeded is counted. ``seed`` is a first response already fetched for ``spec``; it is used
-        once, by the first attempt, and ``chain`` replaces the tier-derived fallback chain."""
+        once, by the first attempt, and ``chain`` replaces the tier-derived fallback chain.
+        ``turn`` is the request's tool turn when an earlier call already worked on it."""
         ledger: dict[tuple[str, str], Usage] = {}
         if classification is not None:
             _record_usage(
                 ledger, classification.provider, classification.model, classification.usage
             )
-        has_tools = bool(req.tools) and req.tool_executor is not None
-        turn = _ToolTurn(list(req.messages)) if has_tools else None
+        if turn is None and _has_tools(req):
+            turn = _ToolTurn(list(req.messages))
         last: MaslulError | None = None
         for fallback_spec in chain if chain is not None else self._fallback_chain(spec, level):
             if turn is not None:
@@ -605,6 +636,11 @@ class _ToolTurn:
     responses: int = 0
 
 
+def _has_tools(req: Request) -> bool:
+    """Whether the router drives a client tool loop for ``req``."""
+    return bool(req.tools) and req.tool_executor is not None
+
+
 async def _answer_pending(turn: _ToolTurn, executor: ToolExecutor) -> None:
     while turn.pending:
         call = turn.pending[0]
@@ -643,13 +679,22 @@ def _request_text(req: Request) -> str:
 
 def _cache_key(req: Request, model: str | ModelSpec | None, level: Level | None) -> str:
     """A stable key over the salient request parts + any explicit pin — so different content,
-    schemas, web-search flags, media, or pins never collide on a cache hit."""
+    schemas, web-search flags, media, raw provider options, or pins never collide on a cache hit.
+
+    Media is keyed by a digest of its bytes, not its count: two photos with the same question are
+    two different requests. ``provider_options`` and ``server_tools`` are keyed because they can
+    change the answer as much as the prompt does (a pinned ``system`` replaces ``req.system`` on
+    Anthropic)."""
     parts = [
         *(req.system or []),
         *(f"{m.role}:{m.content}" for m in req.messages),
         json.dumps(req.response_format, sort_keys=True) if req.response_format else "",
         f"web_search={req.web_search}",
+        f"web_search_max_uses={req.web_search_max_uses}" if req.web_search_max_uses else "",
         f"media={len(req.media or [])}",
+        *(_media_key(part) for part in req.media or []),
+        _json_key("server_tools", req.server_tools),
+        _json_key("provider_options", req.provider_options),
         _params_key(req),
         f"model={model}",
         f"level={level}",
@@ -657,10 +702,23 @@ def _cache_key(req: Request, model: str | ModelSpec | None, level: Level | None)
     return " ".join(p for p in parts if p)
 
 
+def _media_key(part: MediaPart) -> str:
+    return f"{part.mime_type}:{hashlib.sha256(part.data).hexdigest()}"
+
+
+def _json_key(name: str, value: Any) -> str:
+    """``name=<canonical JSON>`` when ``value`` is set, else empty (so an unset field leaves the
+    key as it was). A value JSON can't encode is keyed by its ``repr``."""
+    if not value:
+        return ""
+    return f"{name}={json.dumps(value, sort_keys=True, default=repr)}"
+
+
 def _params_key(req: Request) -> str:
     """The generic generation parameters that change the answer, when any are set (empty
     otherwise, so a plain request keeps the key it always had)."""
     params = {
+        "max_tokens": req.max_tokens,
         "temperature": req.temperature,
         "top_p": req.top_p,
         "top_k": req.top_k,
