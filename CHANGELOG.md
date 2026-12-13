@@ -6,6 +6,8 @@ All notable changes to **maslul** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-13
+
 ### Fixed
 
 - **The response cache no longer serves one request's answer to another.** Its key counted
@@ -416,7 +418,8 @@ Initial release — an async, fully-typed LLM router across Anthropic, Gemini, a
 - Config from TOML or a plain dict (`Router.from_toml` / `Router(config=...)`), with the
   `provider:model` shorthand and env-var-referenced secrets.
 
-[Unreleased]: https://github.com/iliatankelevich/maslul/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/iliatankelevich/maslul/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/iliatankelevich/maslul/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/iliatankelevich/maslul/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/iliatankelevich/maslul/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/iliatankelevich/maslul/compare/v0.4.0...v0.5.0
