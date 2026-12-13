@@ -1087,3 +1087,150 @@ async def test_an_inline_fallback_with_no_hard_tier_is_a_config_error_like_an_es
 
     with pytest.raises(ConfigError):
         await router.complete(_tool_req(_counting_executor([])))
+
+
+async def test_response_cache_keys_on_media_bytes_not_just_their_count() -> None:
+    from maslul import MediaPart
+
+    config = {**_config()["maslul"], "cache": {"mode": "exact"}}
+    fake = FakeProvider("fake")
+    router = Router(config, providers={"fake": fake})
+    question = [Message(role="user", content="What is in this photo?")]
+
+    def photo(data: bytes) -> list[MediaPart]:
+        return [MediaPart(mime_type="image/png", data=data)]
+
+    await router.complete(Request(messages=question, media=photo(b"cat")))
+    dog = await router.complete(Request(messages=question, media=photo(b"dog")))
+    again = await router.complete(Request(messages=question, media=photo(b"dog")))
+    assert dog.cached is False  # another photo is another request
+    assert again.cached is True  # the same photo again is a hit
+    assert len(fake.calls) == 2
+
+
+async def test_response_cache_keys_on_provider_options_and_server_tools() -> None:
+    config = {**_config()["maslul"], "cache": {"mode": "exact"}}
+    fake = FakeProvider("fake")
+    router = Router(config, providers={"fake": fake})
+    question = [Message(role="user", content="Who are you?")]
+
+    def pinned(system: str) -> Request:
+        return Request(messages=question, provider_options={"anthropic": {"system": system}})
+
+    await router.complete(pinned("You are a helpful assistant."))
+    await router.complete(pinned("You are a pirate."))  # a pinned system replaces req.system
+    await router.complete(pinned("You are a pirate."))  # same as the last: a hit
+    await router.complete(Request(messages=question, server_tools=[{"type": "web_fetch"}]))
+    await router.complete(Request(messages=question, max_tokens=50))  # a shorter answer
+    assert len(fake.calls) == 4
+
+
+async def test_verify_cascade_escalation_resumes_the_tools_instead_of_running_them_again() -> None:
+    small = ScriptedProvider(
+        "small",
+        [
+            Response("", None, "small", "small", Usage(), tool_calls=[ToolCall("c1", "add", {})]),
+            Response("a weak answer", None, "small", "small", Usage()),
+        ],
+    )
+    big = ScriptedProvider("big", [Response("a strong answer", None, "big", "big", Usage())])
+    config = {
+        "maslul": {
+            "strategy": "verify_cascade",
+            "tiers": {
+                "simple": {"provider": "small", "model": "small"},
+                "hard": {"provider": "big", "model": "big"},
+            },
+        }
+    }
+    runs: list[str] = []
+    router = Router(
+        config, providers={"small": small, "big": big}, verifier=lambda _req, _resp: False
+    )
+
+    resp = await router.complete(_tool_req(_counting_executor(runs)))
+
+    assert resp.text == "a strong answer"
+    assert resp.level_used is Level.HARD
+    assert runs == ["c1"]  # once, though two tiers worked on the request
+    assert [c.id for c in resp.tool_calls] == ["c1"]
+    resumed = big.requests[0].messages
+    assert [m.role for m in resumed] == ["user", "assistant", "tool"]  # continued, not restarted
+    assert resumed[2].content == "result-c1"
+
+
+async def test_the_classify_call_is_retried_on_a_transient_error() -> None:
+    judge = ScriptedProvider("judge", [RateLimited("429"), _answer('{"level": "medium"}')])
+    tiers = FakeProvider("fake")
+    errors: list[Exception] = []
+    config = _resilient(strategy="classify", min_tokens_to_classify=1)
+    config["maslul"]["classifier"] = {"provider": "judge", "model": "judge"}
+    router = Router(
+        config,
+        providers={"judge": judge, "fake": tiers},
+        on_error=lambda _req, _spec, exc: errors.append(exc),
+    )
+
+    resp = await router.complete(_req())
+
+    assert resp.level_used is Level.MEDIUM
+    assert len(judge.requests) == 2
+    assert [type(e) for e in errors] == [RateLimited]
+
+
+async def test_a_classifier_that_keeps_failing_routes_to_the_default_level() -> None:
+    judge = ScriptedProvider("judge", [RateLimited("429"), RateLimited("429")])
+    tiers = FakeProvider("fake")
+    config = _resilient(strategy="classify", min_tokens_to_classify=1, max_retries=1)
+    config["maslul"]["classifier"] = {"provider": "judge", "model": "judge"}
+    decisions: list[RoutingDecision] = []
+    router = Router(
+        config,
+        providers={"judge": judge, "fake": tiers},
+        on_route=lambda _req, decision: decisions.append(decision),
+    )
+
+    resp = await router.complete(_req())
+
+    assert resp.level_used is Level.HARD  # the default_level, as ROUTE_DEFAULT would pick
+    assert decisions[0].reason == "classify:classifier_failed"
+    assert resp.classification_usage is None  # the failed attempts spent nothing
+    assert len(tiers.calls) == 1
+
+
+async def test_a_failing_classifier_raises_when_fallback_is_off() -> None:
+    judge = ScriptedProvider("judge", [RateLimited("429")])
+    config = _resilient(strategy="classify", min_tokens_to_classify=1, max_retries=0)
+    config["maslul"]["fallback"] = False
+    config["maslul"]["classifier"] = {"provider": "judge", "model": "judge"}
+    router = Router(config, providers={"judge": judge, "fake": FakeProvider("fake")})
+
+    with pytest.raises(RateLimited):
+        await router.complete(_req())
+
+
+async def test_the_classify_call_is_bounded_by_the_request_timeout() -> None:
+    import asyncio
+
+    class Hanging:
+        def __init__(self) -> None:
+            self.name = "judge"
+
+        async def complete(self, spec: ModelSpec, req: Request) -> Response:
+            await asyncio.sleep(10)
+            raise AssertionError("unreachable")
+
+        async def healthcheck(self, spec: ModelSpec) -> None:
+            return None
+
+    config = _resilient(
+        strategy="classify", min_tokens_to_classify=1, max_retries=0, request_timeout=0.01
+    )
+    config["maslul"]["classifier"] = {"provider": "judge", "model": "judge"}
+    tiers = FakeProvider("fake")
+    router = Router(config, providers={"judge": Hanging(), "fake": tiers})
+
+    resp = await router.complete(_req())
+
+    assert resp.level_used is Level.HARD
+    assert len(tiers.calls) == 1
