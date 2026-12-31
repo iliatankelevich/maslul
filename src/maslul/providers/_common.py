@@ -73,8 +73,8 @@ def raw_options(provider: str, options: Mapping[str, Any], *, unscoped: bool) ->
 
     That is its own scoped entry (``{"gemini": {...}}``), on top of — only when ``unscoped`` — the
     legacy unscoped keys. Another provider's entry is never returned. Anthropic and OpenAI pass
-    ``unscoped=True`` for back-compat; Gemini and xAI never applied unscoped keys, and callers put
-    Anthropic-shaped values there (a content-block ``system``), so they pass ``False``.
+    ``unscoped=True`` for back-compat; Gemini, xAI and Meta never applied unscoped keys, and
+    callers put Anthropic-shaped values there (a content-block ``system``), so they pass ``False``.
     """
     out = {k: v for k, v in options.items() if k not in KNOWN_PROVIDERS} if unscoped else {}
     out.update(options.get(provider) or {})
@@ -108,7 +108,7 @@ def media_index(
     behaviour byte for byte.
 
     With ``ContextCache(media=True)``: the **first** user message. Every provider caches a
-    *prefix* — Anthropic explicitly, Gemini/OpenAI/xAI implicitly — so a 100k-token PDF parked
+    *prefix* — Anthropic explicitly, Gemini/OpenAI/xAI/Meta implicitly — so a 100k-token PDF parked
     after the conversation shifts position on every new turn and re-bills in full each time.
     Moving it to the front makes it part of the stable prefix. Single-turn requests are
     unaffected (first user message *is* the last one).
@@ -144,7 +144,8 @@ def media_first(cache: ContextCache | None) -> bool:
 def split_input(total: int, cached: int) -> tuple[int, int]:
     """A cached-*inclusive* prompt total → maslul's disjoint :class:`~maslul.Usage` convention.
 
-    OpenAI, xAI and Gemini all report a prompt total that already *contains* the cached tokens;
+    OpenAI, xAI, Gemini and Meta all report a prompt total that already *contains* the cached
+    tokens;
     Anthropic reports them separately. maslul normalizes on Anthropic's shape — ``input_tokens``
     means "billed at full price" — so the caller can price any provider with one formula
     (see :class:`~maslul.Usage`). Returns ``(billable, cached)``.

@@ -4,7 +4,8 @@ This package is imported as part of ``import maslul`` (the router depends on it)
 stay SDK-free. That is why ``build_provider`` defers importing each concrete provider module to
 the moment it's actually built — each provider module imports its SDK at top level, so importing
 ``maslul.providers.anthropic`` requires the ``anthropic`` extra, importing
-``maslul.providers.gemini`` requires ``gemini``, etc. Deferring keeps ``import maslul`` working
+``maslul.providers.gemini`` requires ``gemini``, ``maslul.providers.meta`` requires
+``meta`` (the ``openai`` SDK), etc. Deferring keeps ``import maslul`` working
 with only the extras you installed (locked in by ``tests/test_import_isolation.py``).
 """
 
@@ -64,6 +65,13 @@ def build_provider(name: str, config: Mapping[str, Any]) -> Provider:
         if not key:
             raise ConfigError("openai not configured (set api_key_env or OPENAI_API_KEY)")
         return OpenAIProvider(api_key=key)
+    if name == "meta":
+        from maslul.providers.meta import MetaProvider
+
+        key = _env(config.get("api_key_env")) or os.environ.get("MODEL_API_KEY")
+        if not key:
+            raise ConfigError("meta not configured (set api_key_env or MODEL_API_KEY)")
+        return MetaProvider(api_key=key, base_url=config.get("base_url"))
     raise ConfigError(f"unknown provider {name!r} — expected one of {sorted(KNOWN_PROVIDERS)}")
 
 

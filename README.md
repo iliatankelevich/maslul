@@ -11,7 +11,7 @@
 
 **Smart LLM router — one call, the right model.**
 
-Async and fully typed, across Anthropic, Gemini, xAI, and OpenAI — routing each request to the
+Async and fully typed, across Anthropic, Gemini, xAI, OpenAI, and Meta — routing each request to the
 right model tier by difficulty. Stop hardcoding model choices and stop re-writing the tool-use /
 structured-output / web-search / retry plumbing for every provider.
 
@@ -36,12 +36,13 @@ asyncio.run(main())
 ## Install
 
 ```bash
-pip install "maslul[anthropic,gemini,xai,openai]"     # or just the providers you use
+pip install "maslul[anthropic,gemini,xai,openai,meta]"     # or just the providers you use
 ```
 
 Each provider's SDK lives behind an extra, so `import maslul` pulls in **none** of them — you
 only install what you route to. `maslul[anthropic]` → `anthropic`; `maslul[gemini]` →
-`google-genai`; `maslul[xai]` → `xai-sdk`; `maslul[openai]` → `openai`. The optional
+`google-genai`; `maslul[xai]` → `xai-sdk`; `maslul[openai]` → `openai`; `maslul[meta]` →
+`openai` (Muse Spark via the Meta Model API, through the OpenAI SDK). The optional
 [Jev hooks](#jev-hooks-optional) are `maslul[jev]` → `httpx`.
 
 ## How it compares
@@ -53,7 +54,7 @@ proxy in front of it.
 |---|---|---|---|
 | Shape | async library you embed (no server) | research framework / trained router | unified SDK **+ proxy server** |
 | Routing | difficulty **tiers** + swappable strategies (`route_default` / `classify` / `classify_and_answer` / `verify_cascade`) + injectable `bypass` / `classifier` / `verifier` hooks | a **trained** strong-vs-weak router | manual config / fallback lists, load-balancing |
-| Providers | Anthropic · Gemini · xAI · OpenAI, **normalized** | model-agnostic (you wire models) | 100+ providers |
+| Providers | Anthropic · Gemini · xAI · OpenAI · Meta, **normalized** | model-agnostic (you wire models) | 100+ providers |
 | Tools / structured / vision | one normalized loop for all | — | per-provider |
 | **Web search** | **one flag, every provider** → `Response.sources` | — | per-provider |
 | Caching | exact **+ semantic** (in-process) | — | exact + semantic (proxy) |
@@ -148,12 +149,12 @@ req = Request(messages=[Message(role="user", content="Extract name + age")],
               response_format={"type": "object", "properties": {"name": {"type": "string"},
                                                                 "age": {"type": "integer"}}})
 
-# Vision — images on every provider; PDFs on Anthropic and Gemini
+# Vision — images on every provider; PDFs on Anthropic, Gemini and Meta
 req = Request(messages=[Message(role="user", content="What's in this image?")],
               media=[MediaPart(mime_type="image/png", data=png_bytes)])
 
-# Web search — one flag, grounded on ANY provider (Anthropic web_search / Gemini Google Search /
-# xAI Agent Tools / OpenAI search models); citations land in resp.sources whichever model answers.
+# Web search — one flag, grounded on ANY provider (Anthropic/Meta web_search / Gemini Google
+# Search / xAI Agent Tools / OpenAI search models); citations land in resp.sources either way.
 req = Request(messages=[Message(role="user", content="Latest news on X?")], web_search=True)
 ```
 
@@ -205,8 +206,8 @@ Ask a second question about a 100k-token PDF and you re-send the whole PDF — A
 from cache for a tenth of the price, but only if you tell it what's stable.
 
 You declare **what is stable**, never a mechanism. Anthropic gets explicit `cache_control`
-breakpoints; Gemini, OpenAI and xAI cache a matching *prefix* automatically, so what they need is
-**layout** — and that's the one lever that works on all four. Set `ttl_seconds` and Gemini also
+breakpoints; Gemini, OpenAI, xAI and Meta cache a matching *prefix* automatically, so what they
+need is **layout** — and that's the one lever that works on all five. Set `ttl_seconds` and Gemini also
 puts the system prompt and tools into an explicit server-side cache, which catches the mid-sized
 prompts its automatic caching misses:
 
@@ -230,12 +231,12 @@ reach it. `media=True` moves the document to the **first** user message **and ah
 into the prefix every provider keys its cache off. Measured live on a 79k-token PDF: a follow-up
 question went **$0.237 → $0.024**.
 
-| | Anthropic | Gemini | OpenAI | xAI |
-|---|---|---|---|---|
-| Mechanism | explicit `cache_control` breakpoints (≤ 4, budgeted for you) | implicit prefix, plus an explicit `CachedContent` when `ttl_seconds` is set | implicit prefix | implicit prefix |
-| `system` / `media` / `history` | ✅ (`system` also covers **tools**) | layout; with `ttl_seconds`, `system` + tools go into the explicit cache | layout only | layout only |
-| `ttl_seconds` | 5 min, or 1 h at `>= 3600` | turns on the explicit cache, as its TTL | `24h` retention at `>= 3600` | — |
-| `key` | — | names the explicit cache, reused per key | `prompt_cache_key` | — (no-op: `xai_sdk` has no per-request headers) |
+| | Anthropic | Gemini | OpenAI | xAI | Meta |
+|---|---|---|---|---|---|
+| Mechanism | explicit `cache_control` breakpoints (≤ 4, budgeted for you) | implicit prefix, plus an explicit `CachedContent` when `ttl_seconds` is set | implicit prefix | implicit prefix | implicit prefix (layout only; no documented cache knobs) |
+| `system` / `media` / `history` | ✅ (`system` also covers **tools**) | layout; with `ttl_seconds`, `system` + tools go into the explicit cache | layout only | layout only | layout only |
+| `ttl_seconds` | 5 min, or 1 h at `>= 3600` | turns on the explicit cache, as its TTL | `24h` retention at `>= 3600` | — | — |
+| `key` | — | names the explicit cache, reused per key | `prompt_cache_key` | — (no-op: `xai_sdk` has no per-request headers) | — |
 
 Two things to know. **Caches are model-scoped and the router picks the model** — a cache written on
 `simple` is cold on `hard`, so pair `media=True` with a pinned model; maslul emits exactly what you
@@ -273,6 +274,8 @@ vertex_project = "my-gcp-project"      # Vertex AI + Application Default Credent
 vertex_location = "global"
 [maslul.providers.xai]
 api_key_env = "XAI_API_KEY"
+[maslul.providers.meta]
+api_key_env = "MODEL_API_KEY"         # Muse Spark; optional base_url overrides api.meta.ai
 ```
 
 Pointing a capability at a different model or provider is a one-line config change — no code
@@ -302,25 +305,28 @@ max_tokens = 8192
 reasoning = "high"
 ```
 
-| Generic | Anthropic | OpenAI | Gemini | xAI |
-|---|---|---|---|---|
-| `max_tokens` | `max_tokens` | `max_completion_tokens` | `max_output_tokens` | `max_tokens` |
-| `temperature` · `top_p` | same name | same name | same name | same name |
-| `top_k` | `top_k` | — | `top_k` | — |
-| `seed` | — | `seed` | `seed` | `seed` |
-| `stop` (request only) | `stop_sequences` | `stop` | `stop_sequences` | `stop` |
-| `reasoning` = `low` · `medium` · `high` | adaptive thinking + `output_config.effort`; a `budget_tokens` on models before Claude 4.6 (Haiku 4.5) | `reasoning_effort` | `thinking_config.thinking_level` | `reasoning_effort` |
-| `tool_choice` = `auto` · `required` · `none` · a tool name (request only) | `tool_choice` | `tool_choice` | `tool_config` | `tool_choice` |
+| Generic | Anthropic | OpenAI | Gemini | xAI | Meta |
+|---|---|---|---|---|---|
+| `max_tokens` | `max_tokens` | `max_completion_tokens` | `max_output_tokens` | `max_tokens` | `max_output_tokens` |
+| `temperature` · `top_p` | same name | same name | same name | same name | same name |
+| `top_k` | `top_k` | — | `top_k` | — | — |
+| `seed` | — | `seed` | `seed` | `seed` | — |
+| `stop` (request only) | `stop_sequences` | `stop` | `stop_sequences` | `stop` | — |
+| `reasoning` = `low` · `medium` · `high` | adaptive thinking + `output_config.effort`; a `budget_tokens` on models before Claude 4.6 (Haiku 4.5) | `reasoning_effort` | `thinking_config.thinking_level` | `reasoning_effort` | `reasoning.effort` |
+| `tool_choice` = `auto` · `required` · `none` · a tool name (request only) | `tool_choice` | `tool_choice` | `tool_config` | `tool_choice` | `tool_choice` |
 
 A **—** means the provider has no equivalent, and the value is ignored. Turning `reasoning` on also
 drops the sampling parameters that reasoning models refuse: `temperature`, `top_p` and `top_k` on
-Anthropic, `temperature`, `top_p` and `stop` on OpenAI, `stop` on xAI. A forced `tool_choice`
+Anthropic, `temperature`, `top_p` and `stop` on OpenAI, `temperature` and `top_p` on Meta, `stop`
+on xAI. Muse Spark reasons by default, so its default output cap is reasoning-sized (16,000)
+even without a `reasoning` level. A forced `tool_choice`
 applies to the first turn of the tool loop only, so the model can still answer. Reasoning tokens
 are billed as output, and `usage.output_tokens` counts them on every provider.
 
 **Raw options, when the generic set isn't enough.** A tier's `options` table takes raw SDK keywords
 for that model, under each SDK's own names (Anthropic `messages.create()`, OpenAI
-`chat.completions.create()`, Gemini `GenerateContentConfig`, xAI `chat.create()`):
+`chat.completions.create()`, Gemini `GenerateContentConfig`, xAI `chat.create()`, Meta
+`responses.create()`):
 
 ```toml
 [maslul.tiers.medium]
@@ -339,7 +345,7 @@ Request(messages=[...], provider_options={
 ```
 
 Unscoped keys (`provider_options={"thinking": ...}`) still work on Anthropic and OpenAI, as before,
-and are ignored by Gemini and xAI.
+and are ignored by Gemini, xAI and Meta.
 
 **Precedence**, lowest to highest: tier generic keys, then request generic fields, then tier
 `options`, then request `provider_options`. Raw always wins, which is how you set what the generic
@@ -360,11 +366,15 @@ set model-specific parameters on the tier.
 | `gemini` | `google-genai` | Vertex AI + ADC (`vertex_project`), or a Gemini Developer API key |
 | `xai` | `xai-sdk` | `XAI_API_KEY` |
 | `openai` | `openai` | `OPENAI_API_KEY` |
+| `meta` | `openai` (Responses API against `api.meta.ai`) | `MODEL_API_KEY` |
 
-Images work on all four. PDFs are sent as documents on Anthropic and Gemini; the OpenAI and xAI
-drivers send every attachment as an image, so route PDF requests to an Anthropic or Gemini tier.
+Images work on all five. PDFs are sent as documents on Anthropic, Gemini and Meta; the OpenAI and
+xAI drivers send every attachment as an image, so route PDF requests to an Anthropic, Gemini or
+Meta tier. The Meta driver refuses other media types (audio, video) with a `ProviderError`, so the
+router can fall back to a tier that takes them.
 
-Provider names follow the API vendor, so xAI's Grok models are `xai:grok-4.3`. The pre-0.6 name
+Provider names follow the API vendor, so xAI's Grok models are `xai:grok-4.3` and Meta's Muse
+Spark is `meta:muse-spark-1.3`. The pre-0.6 name
 `grok` (provider key, `maslul[grok]` extra, `maslul.providers.grok`) still works as a deprecated
 alias and emits a `DeprecationWarning`.
 
