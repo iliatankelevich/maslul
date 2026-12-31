@@ -7,7 +7,7 @@ requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Ilia Tankelevich" }]
-keywords = ["llm", "router", "anthropic", "claude", "gemini", "grok", "xai", "async"]
+keywords = ["llm", "router", "anthropic", "claude", "gemini", "grok", "xai", "openai", "meta", "muse", "async"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -24,6 +24,7 @@ gemini = ["google-genai>=2.8.0"]
 xai = ["xai-sdk>=1.0.0"]
 jev = ["httpx>=0.27"]
 openai = ["openai>=1.0.0"]
+meta = ["openai>=1.0.0"]   # Muse Spark via the Meta Model API, through the openai SDK
 grok = ["xai-sdk>=1.0.0"]   # deprecated alias of the xai extra
 
 [project.urls]

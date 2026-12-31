@@ -6,6 +6,24 @@ All notable changes to **maslul** are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Meta provider — Muse Spark (`meta:muse-spark-1.3`).** A fifth provider, named for the
+  vendor like the others, behind the `maslul[meta]` extra (the `openai` SDK against the Meta
+  Model API at `api.meta.ai`, key in `MODEL_API_KEY`; `base_url` is configurable in
+  `[maslul.providers.meta]`). It speaks the **Responses API** rather than Chat Completions, so
+  the normalized surface is whole: tool use, structured output (`text.format`), image and PDF
+  input, and `web_search=True` grounding with citations in `Response.sources`. The encrypted
+  reasoning item rides `ToolCall.signature` (the slot Gemini's thought signature uses) and is
+  replayed ahead of its `function_call`, so the router's stateless tool loop keeps reasoning
+  continuity without ever surfacing reasoning text. `reasoning` maps to `reasoning.effort`;
+  `seed`/`top_k`/`stop` have no Responses equivalent and are ignored; the default output cap is
+  reasoning-sized (16,000) because Muse Spark thinks by default. `ContextCache` is honoured
+  through stable-first layout only — Meta documents no prompt-cache key or retention knob, so
+  `key`/`ttl_seconds` are no-ops — and cached tokens normalize into
+  `Usage.cache_read_input_tokens`. Media types other than image/PDF (audio, video) raise
+  `ProviderError` so the router can fall back instead of mis-sending them as images.
+
 ## [0.6.2] - 2026-12-13
 
 ### Fixed

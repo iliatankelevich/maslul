@@ -6,7 +6,7 @@ maslul does exactly two things, and nothing else:
 
 1. **Routing** — decide which model *tier* (or exact model) handles each request.
 2. **Provider normalization** — present one `Request`/`Response` shape over the Anthropic,
-   Google Gemini, xAI, and OpenAI SDKs, so callers write the loop once.
+   Google Gemini, xAI, OpenAI, and Meta SDKs, so callers write the loop once.
 
 Everything below serves those two jobs. There is no server, no CLI, and no agent framework.
 
@@ -32,6 +32,7 @@ src/maslul/
    ├─ gemini.py       GeminiProvider      (extra: gemini)
    ├─ xai.py          XAIProvider         (extra: xai)
    ├─ openai.py       OpenAIProvider      (extra: openai)
+   ├─ meta.py         MetaProvider     (extra: meta — openai SDK, Responses API)
    └─ grok.py         deprecated alias of xai.py
 ```
 
@@ -81,7 +82,7 @@ Two escape hatches keep the abstraction from ever boxing you in:
 - **`provider_options`** — raw SDK keywords merged last into the call. Scoped by provider
   (`{"anthropic": {...}, "gemini": {...}}`), each provider reads only its own entry, so one request
   can carry raw options for every tier the router might pick. The legacy unscoped form still
-  reaches Anthropic and OpenAI and is ignored by Gemini and xAI, because callers put
+  reaches Anthropic and OpenAI and is ignored by Gemini, xAI and Meta, because callers put
   Anthropic-shaped values in it (a content-block `system`). A tier's `options` table
   (`ModelSpec.options`) is the per-model equivalent.
 - **`Response.raw`** — the untouched SDK response object.
@@ -144,7 +145,7 @@ class Provider(Protocol):
 - **Client-side tools** (your functions) are looped by the **`Router`**, provider-agnostically: call
   the model, surface `tool_calls`, run `req.tool_executor`, append the results as normalized
   messages, repeat until the model stops (bounded by an iteration guard). Because it works on
-  *normalized* messages, the same loop drives all four providers.
+  *normalized* messages, the same loop drives all five providers.
 - **Server-side tools** (web search) are resolved **inside the provider**. The normalized way to ask
   for it is **`Request.web_search=True`** — every provider then enables its own grounding and
   normalizes citations into `Response.sources`, so the caller never picks a provider-specific
@@ -154,7 +155,9 @@ class Provider(Protocol):
     usage across resumes.
   - `gemini` → a `google_search` grounding `Tool`; sources from the grounding metadata.
   - `xai` → the xAI Agent Tools `web_search` tool; sources from the response citations.
-  The raw `Request.server_tools` passthrough remains for advanced Anthropic-specific specs.
+  - `meta` → the Responses `web_search` tool; sources from `url_citation` annotations.
+  - `openai` → `web_search_options` on search-capable models; `url_citation` annotations.
+  The raw `Request.server_tools` passthrough remains for advanced provider-native specs.
 
 The two compose: a single `provider.complete` call resolves any web searches internally, then
 returns either a client `tool_use` (which the Router loop handles) or the final answer. The
@@ -162,8 +165,8 @@ returns either a client `tool_use` (which the Router loop handles) or the final 
 full-capability turn (client tools + web search), still able to escalate via the sentinel.
 
 Each provider also normalizes: messages/system, tool defs + the call/result round-trip, structured
-output (`response_format` → `Response.structured`), vision (`MediaPart` images on all four, PDFs
-on Anthropic and Gemini), token `Usage`
+output (`response_format` → `Response.structured`), vision (`MediaPart` images on all five, PDFs
+on Anthropic, Gemini and Meta), token `Usage`
 (incl. cache tokens), and **errors** → the `MaslulError` hierarchy so the resilience layer can act
 on them.
 
@@ -173,6 +176,7 @@ on them.
 | `gemini` | `google-genai` | Vertex AI + ADC, or API key | `function_call`/`function_response`, `response_json_schema`, `google_search` grounding; explicit `CachedContent` when `ContextCache.ttl_seconds` is set |
 | `xai` | `xai-sdk` (gRPC) | `XAI_API_KEY` | stateful chat reconstructed each turn; Agent Tools `web_search` |
 | `openai` | `openai` | `OPENAI_API_KEY` | Chat Completions; `web_search_options` + `url_citation` annotations |
+| `meta` | `openai` | `MODEL_API_KEY` | Muse Spark via the Meta Model API; **Responses API** (not Chat Completions) for `web_search` grounding + encrypted-reasoning replay through `ToolCall.signature`; image + PDF input; layout-only prompt caching |
 
 ---
 

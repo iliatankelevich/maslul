@@ -2,7 +2,7 @@
 the routing primitives (:class:`Level`, :class:`Strategy`, :class:`ModelSpec`).
 
 These are provider-agnostic by construction: a :class:`Request` / :class:`Response` pair
-has the same shape whether it was served by Anthropic, Gemini, or xAI.
+has the same shape whether it was served by Anthropic, Gemini, xAI, OpenAI, or Meta.
 """
 
 from __future__ import annotations
@@ -16,7 +16,8 @@ from typing import Any, Literal
 from maslul.errors import ConfigError, MaslulError
 
 #: Generic reasoning depth, translated by each provider into its own knob (Anthropic adaptive
-#: thinking + effort, OpenAI and xAI ``reasoning_effort``, Gemini ``thinking_level``). Only the
+#: thinking + effort, OpenAI and xAI ``reasoning_effort``, Gemini ``thinking_level``, Meta
+#: ``reasoning.effort``). Only the
 #: levels every current model family accepts; anything finer (``xhigh``, ``max``, turning thinking
 #: off) is model-specific and goes in a tier's raw ``options``.
 Reasoning = Literal["low", "medium", "high"]
@@ -29,7 +30,7 @@ TOOL_CHOICE_MODES: frozenset[str] = frozenset({"auto", "required", "none"})
 
 #: Provider names Maslul knows how to dispatch to. The ``provider`` prefix of a
 #: ``"provider:model"`` spec must be one of these.
-KNOWN_PROVIDERS: frozenset[str] = frozenset({"anthropic", "gemini", "xai", "openai"})
+KNOWN_PROVIDERS: frozenset[str] = frozenset({"anthropic", "gemini", "xai", "openai", "meta"})
 
 #: Deprecated provider names and their replacements. ``grok`` became ``xai`` in 0.6.0: providers
 #: are named for the API vendor (like ``anthropic`` and ``openai``), and Grok is xAI's model family.
@@ -145,8 +146,8 @@ class ContextCache:
     cache-read rate (~0.1x on Anthropic). Different layer, and they compose.
 
     A **hint, not a command**: the caller declares *what is stable and for how long*, never a
-    mechanism. Anthropic honours it with explicit ``cache_control`` breakpoints; Gemini, OpenAI and
-    xAI cache a matching prefix automatically and honour it through **prompt layout** (stable
+    mechanism. Anthropic honours it with explicit ``cache_control`` breakpoints; Gemini, OpenAI, xAI
+    and Meta cache a matching prefix automatically and honour it through **prompt layout** (stable
     content first) plus, where available, an affinity key. A provider that can do nothing with a
     field ignores it — the request still succeeds, it just costs full price. Savings are always
     reported the same way, in ``Usage.cache_read_input_tokens``.
@@ -175,8 +176,8 @@ class ContextCache:
     #: Anthropic's 1-hour TTL (2x write premium instead of 1.25x) and OpenAI's 24-hour retention.
     ttl_seconds: int | None = None
     #: Affinity key — a stable per-conversation or per-document id, routing like prompts to the
-    #: same cache. Used by OpenAI (``prompt_cache_key``). **Ignored by Anthropic, Gemini and
-    #: xAI**, which expose no such knob (see the provider docstrings). OpenAI needs roughly
+    #: same cache. Used by OpenAI (``prompt_cache_key``). **Ignored by Anthropic, Gemini, xAI
+    #: and Meta**, which expose no such knob (see the provider docstrings). OpenAI needs roughly
     #: 15 req/min on a key to keep it warm, so a per-document key is useful, a per-message key is
     #: not.
     key: str | None = None
@@ -206,7 +207,9 @@ class ToolCall:
     #: signature and the *next* request is rejected outright — ``400 INVALID_ARGUMENT: Function
     #: call is missing a thought_signature in functionCall parts``. So a provider that mints one
     #: must capture it here, and re-attach it when it rebuilds the turn. Providers with no such
-    #: state (Anthropic, OpenAI, xAI) leave it ``None``.
+    #: state (Anthropic, OpenAI, xAI) leave it ``None``. Meta's Muse Spark is the second
+    #: user of the slot: its encrypted reasoning item rides the first tool call of a turn and
+    #: is replayed ahead of the ``function_call`` (see ``providers/meta.py``).
     signature: bytes | None = None
 
 
@@ -227,8 +230,8 @@ class Request:
     # itself — no client executor. Merged alongside ``tools``; unsupported providers ignore them.
     server_tools: list[dict[str, Any]] | None = None
     # Normalized web search: set ``web_search=True`` and every provider enables its own grounding
-    # (Anthropic web_search tool, Gemini Google Search, xAI Agent Tools web_search) — the caller
-    # doesn't pick a provider-specific mechanism. Citations land in :attr:`Response.sources`.
+    # (Anthropic/Meta web_search tool, Gemini Google Search, xAI Agent Tools web_search) — the
+    # caller doesn't pick a provider-specific mechanism. Citations land in :attr:`Response.sources`.
     web_search: bool = False
     web_search_max_uses: int | None = None  # cap searches/turn where the provider supports it
     response_format: JsonSchema | None = None
@@ -250,7 +253,7 @@ class Request:
     tool_choice: ToolChoice | None = None  # applies to the first turn of the tool loop only
     # Raw SDK keywords, merged last. Scope them by provider — ``{"anthropic": {...}, "gemini":
     # {...}}`` — and each provider reads only its own entry. Unscoped keys are the legacy form:
-    # Anthropic and OpenAI still apply them, Gemini and xAI ignore them.
+    # Anthropic and OpenAI still apply them, Gemini, xAI and Meta ignore them.
     provider_options: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -268,13 +271,13 @@ class Usage:
 
     The prompt's true size is their **sum**; never add ``cache_read`` to ``input_tokens`` expecting
     a total-cost figure. Providers disagree natively — Anthropic reports ``input_tokens`` excluding
-    cached tokens, while OpenAI, xAI and Gemini report a prompt total that *includes* them —
-    so maslul subtracts the cached count on those three (``providers._common.split_input``) and
+    cached tokens, while OpenAI, xAI, Gemini and Meta report a prompt total that *includes*
+    them — so maslul subtracts the cached count there (``providers._common.split_input``) and
     normalizes on Anthropic's shape, the one that maps to money.
 
     ``output_tokens`` is everything billed at the output price, **reasoning / thinking tokens
-    included**. Anthropic and OpenAI already count them in their output figure; xAI and Gemini
-    report them separately, so maslul adds them in.
+    included**. Anthropic, OpenAI and Meta already count them in their output figure; xAI and
+    Gemini report them separately, so maslul adds them in.
     """
 
     input_tokens: int = 0

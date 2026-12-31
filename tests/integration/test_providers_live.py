@@ -26,6 +26,7 @@ requires_xai = pytest.mark.skipif(not os.getenv("XAI_API_KEY"), reason="XAI_API_
 requires_openai = pytest.mark.skipif(
     not os.getenv("OPENAI_API_KEY"), reason="OPENAI_API_KEY not set"
 )
+requires_meta = pytest.mark.skipif(not os.getenv("MODEL_API_KEY"), reason="MODEL_API_KEY not set")
 
 
 def _prompt() -> Request:
@@ -100,7 +101,9 @@ _ADD_TOOL = ToolDef(
 )
 
 
-async def _calculator_round_trip(provider_name: str, provider: Any, model: str) -> None:
+async def _calculator_round_trip(
+    provider_name: str, provider: Any, model: str, max_tokens: int = 256
+) -> None:
     """End-to-end M2: the router drives a real calculator tool round-trip through ``provider``."""
     router = _router(provider_name, provider, model)
 
@@ -119,7 +122,7 @@ async def _calculator_round_trip(provider_name: str, provider: Any, model: str) 
         ],
         tools=[_ADD_TOOL],
         tool_executor=add,
-        max_tokens=256,
+        max_tokens=max_tokens,
     )
     resp = await router.complete(req, level=Level.HARD)
     assert calls == ["add"]
@@ -230,14 +233,16 @@ def _solid_png(rgb: tuple[int, int, int], size: int = 32) -> bytes:
     )
 
 
-async def _structured_round_trip(provider_name: str, provider: Any, model: str) -> None:
+async def _structured_round_trip(
+    provider_name: str, provider: Any, model: str, max_tokens: int = 512
+) -> None:
     router = _router(provider_name, provider, model)
     req = Request(
         messages=[
             Message(role="user", content="Extract the city and country from: Paris is in France.")
         ],
         response_format=_CITY_SCHEMA,
-        max_tokens=512,
+        max_tokens=max_tokens,
     )
     resp = await router.complete(req, level=Level.HARD)
     assert isinstance(resp.structured, dict), f"no structured output: {resp.text!r}"
@@ -245,12 +250,14 @@ async def _structured_round_trip(provider_name: str, provider: Any, model: str) 
     assert "paris" in blob and "france" in blob
 
 
-async def _vision_round_trip(provider_name: str, provider: Any, model: str) -> None:
+async def _vision_round_trip(
+    provider_name: str, provider: Any, model: str, max_tokens: int = 512
+) -> None:
     router = _router(provider_name, provider, model)
     req = Request(
         messages=[Message(role="user", content="What color fills this image? One word.")],
         media=[MediaPart(mime_type="image/png", data=_solid_png((0, 0, 255)))],
-        max_tokens=512,
+        max_tokens=max_tokens,
     )
     resp = await router.complete(req, level=Level.HARD)
     assert "blue" in resp.text.lower(), f"expected 'blue', got: {resp.text!r}"
@@ -316,14 +323,16 @@ async def test_xai_vision_live() -> None:
 # citations in Response.sources — so the caller never picks a provider-specific mechanism.
 
 
-async def _web_search_round_trip(provider_name: str, provider: Any, model: str) -> None:
+async def _web_search_round_trip(
+    provider_name: str, provider: Any, model: str, max_tokens: int = 1024
+) -> None:
     router = _router(provider_name, provider, model)
     req = Request(
         messages=[
             Message(role="user", content="Who is the current CEO of OpenAI? Cite your source.")
         ],
         web_search=True,
-        max_tokens=1024,
+        max_tokens=max_tokens,
     )
     resp = await router.complete(req, level=Level.HARD)
     assert resp.text.strip()
@@ -393,6 +402,60 @@ async def test_openai_web_search_live() -> None:
     # Web search needs a search-capable model.
     model = os.getenv("MASLUL_OPENAI_SEARCH_MODEL", "gpt-4o-search-preview")
     await _web_search_round_trip("openai", _openai_provider(), model)
+
+
+# --- Meta / Muse Spark (live) — Responses API surface -----------------------------------
+# Reasoning tokens count against max_tokens and Muse Spark thinks by default, so these
+# pass a roomier cap than the other providers' round-trips.
+
+
+def _meta_provider() -> Any:
+    from maslul.providers.meta import MetaProvider
+
+    return MetaProvider()
+
+
+def _meta_model() -> str:
+    return os.getenv("MASLUL_META_MODEL", "muse-spark-1.3")
+
+
+@requires_meta
+async def test_meta_live() -> None:
+    provider = _meta_provider()
+    spec = ModelSpec(provider="meta", model=_meta_model())
+    resp = await provider.complete(
+        spec,
+        Request(
+            messages=[Message(role="user", content="Reply with exactly the word: pong")],
+            max_tokens=4096,
+        ),
+    )
+    assert resp.text.strip()
+    assert resp.usage.output_tokens > 0
+    assert resp.provider == "meta"
+    await provider.healthcheck(spec)
+
+
+@requires_meta
+async def test_meta_tool_loop_live() -> None:
+    # Exercises the encrypted-reasoning replay: the second turn must carry the reasoning
+    # item ahead of the function_call, or the stateless Responses call is rejected.
+    await _calculator_round_trip("meta", _meta_provider(), _meta_model(), max_tokens=4096)
+
+
+@requires_meta
+async def test_meta_structured_live() -> None:
+    await _structured_round_trip("meta", _meta_provider(), _meta_model(), max_tokens=4096)
+
+
+@requires_meta
+async def test_meta_vision_live() -> None:
+    await _vision_round_trip("meta", _meta_provider(), _meta_model(), max_tokens=4096)
+
+
+@requires_meta
+async def test_meta_web_search_live() -> None:
+    await _web_search_round_trip("meta", _meta_provider(), _meta_model(), max_tokens=4096)
 
 
 # --- M4: classify strategies (live, Anthropic) -------------------------------------------

@@ -16,6 +16,7 @@ from maslul.errors import ConfigError
 from maslul.providers import build_provider
 from maslul.providers.anthropic import AnthropicProvider
 from maslul.providers.gemini import GeminiProvider
+from maslul.providers.meta import MetaProvider
 from maslul.providers.openai import OpenAIProvider
 from maslul.providers.xai import XAIProvider
 from maslul.types import (
@@ -238,6 +239,7 @@ async def test_build_provider_dispatches_by_name(monkeypatch: pytest.MonkeyPatch
     assert isinstance(build_provider("gemini", cfg), GeminiProvider)
     assert isinstance(build_provider("xai", cfg), XAIProvider)
     assert isinstance(build_provider("openai", cfg), OpenAIProvider)
+    assert isinstance(build_provider("meta", cfg), MetaProvider)
 
 
 async def test_build_provider_accepts_deprecated_grok(monkeypatch: pytest.MonkeyPatch) -> None:
